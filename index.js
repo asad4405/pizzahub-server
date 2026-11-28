@@ -1,12 +1,11 @@
 import express from "express";
-import cors from 'cors';
-import 'dotenv/config';
-import { MongoClient, ObjectId } from 'mongodb';
+import cors from "cors";
+import "dotenv/config";
+import { MongoClient, ObjectId } from "mongodb";
 
 const app = express();
 const PORT = process.env.PORT || 8000;
 
-// middleware
 app.use(cors());
 app.use(express.json());
 
@@ -22,21 +21,33 @@ export async function connectToMongoDB() {
 }
 
 const connectedClient = await connectToMongoDB();
-const db = connectedClient.db('pizzahub');
+const db = connectedClient.db("pizzahub");
 const menuItemsCollection = db.collection("menu");
 const usersCollection = db.collection("user");
 const ordersCollection = db.collection("order");
+
+const findUserByIdOrEmail = async ({ userId, email }) => {
+    if (email) {
+        return usersCollection.findOne({ email: String(email).trim() });
+    }
+    if (userId) {
+        const idStr = String(userId).trim();
+        return usersCollection.findOne(
+            ObjectId.isValid(idStr)
+                ? { $or: [{ id: idStr }, { _id: new ObjectId(idStr) }] }
+                : { id: idStr }
+        );
+    }
+    return null;
+};
 
 app.get("/", (req, res) => {
     res.send("Server Runing ...");
 });
 
 // =========================== website part start ========================= //
-//menu list
 app.get("/api/menu-items", async (req, res) => {
-    const query = {};
-
-    query.status = "approved";
+    const query = { status: "approved" };
 
     if (req.query.category && req.query.category !== "all") {
         query.category = String(req.query.category);
@@ -72,7 +83,6 @@ app.get("/api/menu-items", async (req, res) => {
     res.send({ success: true, items });
 });
 
-// menu item details
 app.get("/api/menu-items/:id", async (req, res) => {
     const { id } = req.params;
 
@@ -96,8 +106,8 @@ app.get("/api/menu-items/:id", async (req, res) => {
 });
 // =========================== website part end ========================= //
 
-// =========================== customer part start ========================= //
-// create order 
+// =========================== orders part start ========================= //
+// create order (with DB-level isBlocked & role check)
 app.post("/api/orders", async (req, res) => {
     const {
         menuItemId,
@@ -118,7 +128,17 @@ app.post("/api/orders", async (req, res) => {
         return res.status(401).send({ success: false, message: "Login required" });
     }
 
-    if (customerRole !== "customer") {
+    const dbUser = await findUserByIdOrEmail({ userId: customerId, email: customerEmail });
+
+    if (dbUser?.isBlocked) {
+        return res.status(403).send({
+            success: false,
+            message: "Your account is blocked. You cannot place orders.",
+        });
+    }
+
+    const effectiveRole = dbUser?.role || customerRole;
+    if (effectiveRole !== "customer") {
         return res.status(403).send({ success: false, message: "Only customers can order" });
     }
 
@@ -129,37 +149,47 @@ app.post("/api/orders", async (req, res) => {
     const newOrder = {
         menuItemId,
         itemName,
-        price,
+        price: Number(price),
         vendorId,
         vendorName,
         deliveryDate,
         deliveryAddress,
         note: note || "",
-        customerId: customerId || null,
-        customerName: customerName || "",
-        customerEmail: customerEmail || "",
+        customerId: dbUser?.id || customerId || null,
+        customerName: dbUser?.name || customerName || "",
+        customerEmail: dbUser?.email || customerEmail || "",
         status: "pending",
         createdAt: new Date(),
     };
 
     const result = await ordersCollection.insertOne(newOrder);
-    res.status(201).send({ success: true, order: { _id: result.insertedId, ...newOrder } });
+    res.status(201).send({
+        success: true,
+        order: { _id: result.insertedId, ...newOrder },
+    });
 });
 
-// get orders 
+// single unified GET /api/orders
 app.get("/api/orders", async (req, res) => {
-    const { customerId, customerEmail } = req.query;
-    const query = {};
+    const { role, vendorId, customerId, customerEmail } = req.query;
 
-    if (customerId) {
-        query.customerId = customerId;
+    let query = {};
+
+    if (role === "admin") {
+        query = {};
+    } else if (vendorId) {
+        query = { vendorId: String(vendorId) };
+    } else if (customerId) {
+        query = { customerId: String(customerId) };
     } else if (customerEmail) {
-        query.customerEmail = customerEmail;
+        query = { customerEmail: String(customerEmail) };
+    } else {
+        return res.send({ success: true, orders: [] });
     }
 
     const orders = await ordersCollection
         .find(query)
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .toArray();
 
     res.send({
@@ -197,456 +227,7 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
     res.send({ success: true, message: "Order cancelled successfully" });
 });
 
-// get & update customer profile
-app.route("/api/customer/profile")
-    .get(async (req, res) => {
-        const { email, userId } = req.query;
-
-        if (!email && !userId) {
-            return res.status(400).send({
-                success: false,
-                message: "Email or userId is required",
-            });
-        }
-
-        const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
-
-        const profile = await usersCollection.findOne(filter);
-
-        if (!profile) {
-            return res.status(404).send({
-                success: false,
-                message: "Customer profile not found",
-            });
-        }
-
-        res.send({
-            success: true,
-            profile,
-        });
-    })
-    .patch(async (req, res) => {
-        const { userId, email, name, phone, address, image } = req.body;
-
-        if (!userId && !email) {
-            return res.status(400).send({
-                success: false,
-                message: "User ID or email is required",
-            });
-        }
-
-        const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
-
-        const updateDoc = {
-            $set: {
-                name: name || "",
-                phone: phone || "",
-                address: address || "",
-                image: image || "",
-                updatedAt: new Date(),
-            },
-        };
-
-        const result = await usersCollection.updateOne(filter, updateDoc);
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({
-                success: false,
-                message: "Customer profile not found",
-            });
-        }
-
-        res.send({
-            success: true,
-            message: "Customer profile updated successfully",
-        });
-    });
-
-
-// =========================== customer part end ========================= //
-
-
-//  =========================== vendor part start ========================= //
-// vendor wise menu list
-app.get("/api/menu-items/vendor/:vendorId", async (req, res) => {
-    const vendor = await usersCollection.findOne({ id: req.params.vendorId });
-    const items = await menuItemsCollection
-        .find({ vendorId: req.params.vendorId })
-        .sort({ createdAt: -1 })
-        .toArray();
-
-    res.send({
-        success: true,
-        items,
-        isPremium: vendor?.subscriptionPlan === "premium",
-    });
-});
-// vendor create menu
-app.post("/api/menu-items", async (req, res) => {
-    const { vendorId, itemName, category, description, price, location, image, imageUrl } = req.body;
-
-    const vendor = await usersCollection.findOne({ id: vendorId });
-    const isPremium = vendor?.subscriptionPlan === "premium";
-
-    const activeCount = await menuItemsCollection.countDocuments({
-        vendorId,
-        status: { $in: ["pending", "approved"] },
-    });
-
-    if (!isPremium && activeCount >= 3) {
-        return res.send({ success: false, message: "Free plan limit: max 3 active items" });
-    }
-
-    const newItem = {
-        vendorId,
-        itemName,
-        category,
-        description: description || "",
-        price: Number(price),
-        location,
-        image: (image || imageUrl || "").trim(),
-        status: "pending",
-        createdAt: new Date(),
-    };
-
-    const result = await menuItemsCollection.insertOne(newItem);
-    res.send({
-        success: true,
-        message: "Menu item added successfully!",
-        _id: result.insertedId,
-        ...newItem,
-    });
-});
-// vendor status menu 
-app.patch("/api/menu-items/:id/status", async (req, res) => {
-    const { id } = req.params;
-    const { vendorId, status } = req.body;
-
-    if (!ObjectId.isValid(id)) {
-        return res.send({ success: false, message: "Invalid menu item ID" });
-    }
-
-    const allowedVendorStatuses = ["inactive", "pending"];
-    if (!allowedVendorStatuses.includes(status)) {
-        return res.send({ success: false, message: "Invalid status for vendor" });
-    }
-
-    if (status === "pending") {
-        const vendor = await usersCollection.findOne({ id: vendorId });
-        const isPremium = vendor?.subscriptionPlan === "premium";
-        const activeCount = await menuItemsCollection.countDocuments({
-            vendorId,
-            _id: { $ne: new ObjectId(id) },
-            status: { $in: ["pending", "approved"] },
-        });
-
-        if (!isPremium && activeCount >= 3) {
-            return res.send({ success: false, message: "Free plan limit: max 3 active items" });
-        }
-    }
-
-    const result = await menuItemsCollection.updateOne(
-        { _id: new ObjectId(id), vendorId },
-        { $set: { status } }
-    );
-
-    if (result.matchedCount === 0) {
-        return res.send({ success: false, message: "Menu item not found" });
-    }
-
-    res.send({ success: true, message: `Menu item marked as ${status}!` });
-});
-
-// vendor edit menu
-app.patch("/api/menu-items/:id", async (req, res) => {
-    const { id } = req.params;
-    const { vendorId, itemName, category, price, location, description, image, imageUrl } = req.body;
-
-    if (!ObjectId.isValid(id)) {
-        return res.send({ success: false, message: "Invalid menu item ID" });
-    }
-
-    const updatedFields = {
-        itemName,
-        category,
-        price: Number(price),
-        location,
-        description: description || "",
-        image: (image ?? imageUrl ?? "").trim(),
-        status: "pending",
-    };
-
-    const result = await menuItemsCollection.updateOne(
-        { _id: new ObjectId(id), vendorId },
-        { $set: updatedFields }
-    );
-
-    if (result.matchedCount === 0) {
-        return res.send({ success: false, message: "Menu item not found" });
-    }
-
-    res.send({ success: true, message: "Menu item updated successfully!" });
-});
-
-// vendor delete menu
-app.delete("/api/menu-items/:id", async (req, res) => {
-    const { id } = req.params;
-    const vendorId = req.body?.vendorId || req.query?.vendorId;
-
-    if (!ObjectId.isValid(id)) {
-        return res.send({ success: false, message: "Invalid menu item ID" });
-    }
-
-    const result = await menuItemsCollection.deleteOne({
-        _id: new ObjectId(id),
-        ...(vendorId ? { vendorId } : {}),
-    });
-
-    if (result.deletedCount === 0) {
-        return res.send({ success: false, message: "Menu item not found" });
-    }
-
-    res.send({ success: true, message: "Menu item deleted successfully!" });
-});
-
-// get orders 
-app.get("/api/orders", async (req, res) => {
-    const { vendorId, customerId, customerEmail } = req.query;
-
-    if (!vendorId && !customerId && !customerEmail) {
-        return res.send({
-            success: true,
-            orders: [],
-        });
-    }
-
-    const query = {};
-
-    if (vendorId) {
-        query.vendorId = vendorId;
-    } else if (customerId) {
-        query.customerId = customerId;
-    } else if (customerEmail) {
-        query.customerEmail = customerEmail;
-    }
-
-    const orders = await ordersCollection
-        .find(query)
-        .sort({ createdAt: -1 })
-        .toArray();
-
-    res.send({
-        success: true,
-        orders,
-    });
-});
-
-// update order status by vendor
-app.patch("/api/orders/:id/status", async (req, res) => {
-    const { id } = req.params;
-    const { status } = req.body;
-
-    const allowedStatuses = ["pending", "accepted", "preparing", "delivered", "cancelled"];
-
-    if (!ObjectId.isValid(id)) {
-        return res.status(400).send({ success: false, message: "Invalid order ID" });
-    }
-
-    if (!allowedStatuses.includes(status)) {
-        return res.status(400).send({ success: false, message: "Invalid status value" });
-    }
-
-    const result = await ordersCollection.updateOne(
-        { _id: new ObjectId(id) },
-        { $set: { status, updatedAt: new Date() } }
-    );
-
-    if (result.matchedCount === 0) {
-        return res.status(404).send({ success: false, message: "Order not found" });
-    }
-
-    res.send({ success: true, message: `Order marked as ${status}` });
-});
-
-// update vendor profile
-app.route("/api/vendor/profile")
-    .get(async (req, res) => {
-        const { email, userId } = req.query;
-
-        if (!email && !userId) {
-            return res.status(400).send({
-                success: false,
-                message: "Email or userId is required",
-            });
-        }
-
-        const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
-
-        const profile = await usersCollection.findOne(filter);
-
-        if (!profile) {
-            return res.status(404).send({
-                success: false,
-                message: "Vendor profile not found",
-            });
-        }
-
-        res.send({
-            success: true,
-            profile,
-        });
-    })
-    .patch(async (req, res) => {
-        const {
-            userId,
-            email,
-            name,
-            businessName,
-            phone,
-            address,
-            description,
-            image,
-        } = req.body;
-
-        if (!userId && !email) {
-            return res.status(400).send({
-                success: false,
-                message: "User ID or email is required",
-            });
-        }
-
-        const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
-
-        const updateDoc = {
-            $set: {
-                name: name || "",
-                businessName: businessName || "",
-                vendorName: businessName || "",
-                phone: phone || "",
-                address: address || "",
-                description: description || "",
-                image: image || "",
-                updatedAt: new Date(),
-            },
-        };
-
-        const result = await usersCollection.updateOne(filter, updateDoc);
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({
-                success: false,
-                message: "Vendor profile not found",
-            });
-        }
-
-        res.send({
-            success: true,
-            message: "Profile updated successfully",
-        });
-    });
-//  =========================== vendor part end ========================= //
-
-
-//  =========================== admin part start ========================= //
-// admin menu data
-app.get("/api/admin/menu-items", async (req, res) => {
-    const status = req.query.status ? String(req.query.status) : "";
-    const filter = status && status !== "all" ? { status } : {};
-
-    const items = await menuItemsCollection
-        .find(filter)
-        .sort({ createdAt: -1, _id: -1 })
-        .toArray();
-
-    res.send({ success: true, items });
-});
-
-// admin status update
-app.patch("/api/admin/menu-items/:id/status", async (req, res) => {
-    const { id } = req.params;
-    const { status } = req.body;
-
-    if (!ObjectId.isValid(id)) {
-        return res.send({ success: false, message: "Invalid menu item ID" });
-    }
-
-    const allowedAdminStatuses = ["approved", "rejected"];
-    if (!allowedAdminStatuses.includes(status)) {
-        return res.send({
-            success: false,
-            message: "Admin can only set status to approved or rejected",
-        });
-    }
-
-    const result = await menuItemsCollection.updateOne(
-        { _id: new ObjectId(id) },
-        { $set: { status } }
-    );
-
-    if (result.matchedCount === 0) {
-        return res.send({ success: false, message: "Menu item not found" });
-    }
-
-    res.send({ success: true, message: `Menu item marked as ${status}!` });
-});
-// admin menu delete
-app.delete("/api/admin/menu-items/:id", async (req, res) => {
-    const { id } = req.params;
-
-    if (!ObjectId.isValid(id)) {
-        return res.send({ success: false, message: "Invalid menu item ID" });
-    }
-
-    const result = await menuItemsCollection.deleteOne({ _id: new ObjectId(id) });
-
-    if (result.deletedCount === 0) {
-        return res.send({ success: false, message: "Menu item not found" });
-    }
-
-    res.send({ success: true, message: "Menu item deleted successfully!" });
-});
-
-// get orders 
-app.get("/api/orders", async (req, res) => {
-    const { vendorId, customerId, customerEmail } = req.query;
-    const query = {};
-
-    if (vendorId) {
-        query.vendorId = vendorId;
-    } else if (customerId) {
-        query.customerId = customerId;
-    } else if (customerEmail) {
-        query.customerEmail = customerEmail;
-    }
-
-    const orders = await ordersCollection
-        .find(query)
-        .sort({ createdAt: -1 })
-        .toArray();
-
-    res.send({
-        success: true,
-        orders,
-    });
-});
-
-// update order status admin
+// update order status (vendor / admin)
 app.patch("/api/orders/:id/status", async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
@@ -689,9 +270,10 @@ app.delete("/api/orders/:id", async (req, res) => {
 
     res.send({ success: true, message: "Order deleted successfully" });
 });
+// =========================== orders part end ========================= //
 
-// get & update admin profile
-app.route("/api/admin/profile")
+// =========================== customer & vendor profile ========================= //
+app.route("/api/customer/profile")
     .get(async (req, res) => {
         const { email, userId } = req.query;
 
@@ -702,25 +284,16 @@ app.route("/api/admin/profile")
             });
         }
 
-        const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
-
-        const profile = await usersCollection.findOne(filter);
+        const profile = await findUserByIdOrEmail({ userId, email });
 
         if (!profile) {
             return res.status(404).send({
                 success: false,
-                message: "Admin profile not found",
+                message: "Customer profile not found",
             });
         }
 
-        res.send({
-            success: true,
-            profile,
-        });
+        res.send({ success: true, profile });
     })
     .patch(async (req, res) => {
         const { userId, email, name, phone, address, image } = req.body;
@@ -733,12 +306,12 @@ app.route("/api/admin/profile")
         }
 
         const filter = email
-            ? { email }
-            : ObjectId.isValid(userId)
-                ? { _id: new ObjectId(userId) }
-                : { id: userId };
+            ? { email: String(email).trim() }
+            : ObjectId.isValid(String(userId))
+                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
+                : { id: String(userId) };
 
-        const updateDoc = {
+        const result = await usersCollection.updateOne(filter, {
             $set: {
                 name: name || "",
                 phone: phone || "",
@@ -746,9 +319,135 @@ app.route("/api/admin/profile")
                 image: image || "",
                 updatedAt: new Date(),
             },
-        };
+        });
 
-        const result = await usersCollection.updateOne(filter, updateDoc);
+        if (result.matchedCount === 0) {
+            return res.status(404).send({
+                success: false,
+                message: "Customer profile not found",
+            });
+        }
+
+        res.send({ success: true, message: "Customer profile updated successfully" });
+    });
+
+app.route("/api/vendor/profile")
+    .get(async (req, res) => {
+        const { email, userId } = req.query;
+
+        if (!email && !userId) {
+            return res.status(400).send({
+                success: false,
+                message: "Email or userId is required",
+            });
+        }
+
+        const profile = await findUserByIdOrEmail({ userId, email });
+
+        if (!profile) {
+            return res.status(404).send({
+                success: false,
+                message: "Vendor profile not found",
+            });
+        }
+
+        res.send({ success: true, profile });
+    })
+    .patch(async (req, res) => {
+        const {
+            userId,
+            email,
+            name,
+            businessName,
+            phone,
+            address,
+            description,
+            image,
+        } = req.body;
+
+        if (!userId && !email) {
+            return res.status(400).send({
+                success: false,
+                message: "User ID or email is required",
+            });
+        }
+
+        const filter = email
+            ? { email: String(email).trim() }
+            : ObjectId.isValid(String(userId))
+                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
+                : { id: String(userId) };
+
+        const result = await usersCollection.updateOne(filter, {
+            $set: {
+                name: name || "",
+                businessName: businessName || "",
+                vendorName: businessName || "",
+                phone: phone || "",
+                address: address || "",
+                description: description || "",
+                image: image || "",
+                updatedAt: new Date(),
+            },
+        });
+
+        if (result.matchedCount === 0) {
+            return res.status(404).send({
+                success: false,
+                message: "Vendor profile not found",
+            });
+        }
+
+        res.send({ success: true, message: "Profile updated successfully" });
+    });
+
+app.route("/api/admin/profile")
+    .get(async (req, res) => {
+        const { email, userId } = req.query;
+
+        if (!email && !userId) {
+            return res.status(400).send({
+                success: false,
+                message: "Email or userId is required",
+            });
+        }
+
+        const profile = await findUserByIdOrEmail({ userId, email });
+
+        if (!profile) {
+            return res.status(404).send({
+                success: false,
+                message: "Admin profile not found",
+            });
+        }
+
+        res.send({ success: true, profile });
+    })
+    .patch(async (req, res) => {
+        const { userId, email, name, phone, address, image } = req.body;
+
+        if (!userId && !email) {
+            return res.status(400).send({
+                success: false,
+                message: "User ID or email is required",
+            });
+        }
+
+        const filter = email
+            ? { email: String(email).trim() }
+            : ObjectId.isValid(String(userId))
+                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
+                : { id: String(userId) };
+
+        const result = await usersCollection.updateOne(filter, {
+            $set: {
+                name: name || "",
+                phone: phone || "",
+                address: address || "",
+                image: image || "",
+                updatedAt: new Date(),
+            },
+        });
 
         if (result.matchedCount === 0) {
             return res.status(404).send({
@@ -757,26 +456,214 @@ app.route("/api/admin/profile")
             });
         }
 
-        res.send({
-            success: true,
-            message: "Admin profile updated successfully",
-        });
+        res.send({ success: true, message: "Admin profile updated successfully" });
     });
 
-
-// all users
-app.get("/api/users", async (req, res) => {
-    const users = await usersCollection
-        .find({})
+// =========================== vendor menu part ========================= //
+app.get("/api/menu-items/vendor/:vendorId", async (req, res) => {
+    const vendor = await findUserByIdOrEmail({ userId: req.params.vendorId });
+    const items = await menuItemsCollection
+        .find({ vendorId: req.params.vendorId })
+        .sort({ createdAt: -1 })
         .toArray();
 
+    res.send({
+        success: true,
+        items,
+        isPremium: vendor?.subscriptionPlan === "premium",
+    });
+});
+
+app.post("/api/menu-items", async (req, res) => {
+    const { vendorId, itemName, category, description, price, location, image, imageUrl } = req.body;
+
+    const vendor = await findUserByIdOrEmail({ userId: vendorId });
+    const isPremium = vendor?.subscriptionPlan === "premium";
+
+    const activeCount = await menuItemsCollection.countDocuments({
+        vendorId,
+        status: { $in: ["pending", "approved"] },
+    });
+
+    if (!isPremium && activeCount >= 3) {
+        return res.send({ success: false, message: "Free plan limit: max 3 active items" });
+    }
+
+    const newItem = {
+        vendorId,
+        itemName,
+        category,
+        description: description || "",
+        price: Number(price),
+        location,
+        image: (image || imageUrl || "").trim(),
+        status: "pending",
+        createdAt: new Date(),
+    };
+
+    const result = await menuItemsCollection.insertOne(newItem);
+    res.send({
+        success: true,
+        message: "Menu item added successfully!",
+        _id: result.insertedId,
+        ...newItem,
+    });
+});
+
+app.patch("/api/menu-items/:id/status", async (req, res) => {
+    const { id } = req.params;
+    const { vendorId, status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+        return res.send({ success: false, message: "Invalid menu item ID" });
+    }
+
+    const allowedVendorStatuses = ["inactive", "pending"];
+    if (!allowedVendorStatuses.includes(status)) {
+        return res.send({ success: false, message: "Invalid status for vendor" });
+    }
+
+    if (status === "pending") {
+        const vendor = await findUserByIdOrEmail({ userId: vendorId });
+        const isPremium = vendor?.subscriptionPlan === "premium";
+        const activeCount = await menuItemsCollection.countDocuments({
+            vendorId,
+            _id: { $ne: new ObjectId(id) },
+            status: { $in: ["pending", "approved"] },
+        });
+
+        if (!isPremium && activeCount >= 3) {
+            return res.send({ success: false, message: "Free plan limit: max 3 active items" });
+        }
+    }
+
+    const result = await menuItemsCollection.updateOne(
+        { _id: new ObjectId(id), vendorId },
+        { $set: { status } }
+    );
+
+    if (result.matchedCount === 0) {
+        return res.send({ success: false, message: "Menu item not found" });
+    }
+
+    res.send({ success: true, message: `Menu item marked as ${status}!` });
+});
+
+app.patch("/api/menu-items/:id", async (req, res) => {
+    const { id } = req.params;
+    const { vendorId, itemName, category, price, location, description, image, imageUrl } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+        return res.send({ success: false, message: "Invalid menu item ID" });
+    }
+
+    const updatedFields = {
+        itemName,
+        category,
+        price: Number(price),
+        location,
+        description: description || "",
+        image: (image ?? imageUrl ?? "").trim(),
+        status: "pending",
+    };
+
+    const result = await menuItemsCollection.updateOne(
+        { _id: new ObjectId(id), vendorId },
+        { $set: updatedFields }
+    );
+
+    if (result.matchedCount === 0) {
+        return res.send({ success: false, message: "Menu item not found" });
+    }
+
+    res.send({ success: true, message: "Menu item updated successfully!" });
+});
+
+app.delete("/api/menu-items/:id", async (req, res) => {
+    const { id } = req.params;
+    const vendorId = req.body?.vendorId || req.query?.vendorId;
+
+    if (!ObjectId.isValid(id)) {
+        return res.send({ success: false, message: "Invalid menu item ID" });
+    }
+
+    const result = await menuItemsCollection.deleteOne({
+        _id: new ObjectId(id),
+        ...(vendorId ? { vendorId } : {}),
+    });
+
+    if (result.deletedCount === 0) {
+        return res.send({ success: false, message: "Menu item not found" });
+    }
+
+    res.send({ success: true, message: "Menu item deleted successfully!" });
+});
+
+// =========================== admin part start ========================= //
+app.get("/api/admin/menu-items", async (req, res) => {
+    const status = req.query.status ? String(req.query.status) : "";
+    const filter = status && status !== "all" ? { status } : {};
+
+    const items = await menuItemsCollection
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray();
+
+    res.send({ success: true, items });
+});
+
+app.patch("/api/admin/menu-items/:id/status", async (req, res) => {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+        return res.send({ success: false, message: "Invalid menu item ID" });
+    }
+
+    const allowedAdminStatuses = ["approved", "rejected"];
+    if (!allowedAdminStatuses.includes(status)) {
+        return res.send({
+            success: false,
+            message: "Admin can only set status to approved or rejected",
+        });
+    }
+
+    const result = await menuItemsCollection.updateOne(
+        { _id: new ObjectId(id) },
+        { $set: { status } }
+    );
+
+    if (result.matchedCount === 0) {
+        return res.send({ success: false, message: "Menu item not found" });
+    }
+
+    res.send({ success: true, message: `Menu item marked as ${status}!` });
+});
+
+app.delete("/api/admin/menu-items/:id", async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+        return res.send({ success: false, message: "Invalid menu item ID" });
+    }
+
+    const result = await menuItemsCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 0) {
+        return res.send({ success: false, message: "Menu item not found" });
+    }
+
+    res.send({ success: true, message: "Menu item deleted successfully!" });
+});
+
+app.get("/api/users", async (req, res) => {
+    const users = await usersCollection.find({}).toArray();
     res.send({ success: true, users });
 });
 
-// block / unblock user 
 app.patch("/api/users/:id/block", async (req, res) => {
     const filter = ObjectId.isValid(req.params.id)
-        ? { _id: new ObjectId(req.params.id) }
+        ? { $or: [{ _id: new ObjectId(req.params.id) }, { id: req.params.id }] }
         : { id: req.params.id };
 
     const targetUser = await usersCollection.findOne(filter);
@@ -803,10 +690,9 @@ app.patch("/api/users/:id/block", async (req, res) => {
     });
 });
 
-// delete user without admin
 app.delete("/api/users/:id", async (req, res) => {
     const filter = ObjectId.isValid(req.params.id)
-        ? { _id: new ObjectId(req.params.id) }
+        ? { $or: [{ _id: new ObjectId(req.params.id) }, { id: req.params.id }] }
         : { id: req.params.id };
 
     const targetUser = await usersCollection.findOne(filter);
@@ -820,30 +706,27 @@ app.delete("/api/users/:id", async (req, res) => {
     await usersCollection.deleteOne(filter);
     res.send({ success: true, message: "User deleted" });
 });
-//  =========================== admin part end ========================= //
+// =========================== admin part end ========================= //
 
 // dashboard overview data for customer, vendor, admin
 app.get("/api/dashboard/overview", async (req, res) => {
-    const { role = "customer", email } = req.query;
+    const { role = "customer", email = "", userId = "" } = req.query;
 
-    let query = {};
-    if (role === "customer" && email) {
-        query = {
-            $or: [{ customerEmail: email }, { email }],
-        };
-    } else if (role === "vendor" && email) {
-        query = {
-            $or: [{ vendorEmail: email }, { sellerEmail: email }],
-        };
+    if (role !== "admin" && !email && !userId) {
+        return res.send({ success: true, totalOrders: 0, statusCounts: {}, recentOrders: [] });
     }
 
-    const orders = await ordersCollection
-        .find(query)
-        .sort({ createdAt: -1, _id: -1 })
-        .toArray();
+    const query =
+        role === "admin"
+            ? {}
+            : role === "vendor"
+                ? { $or: [{ vendorEmail: email }, { sellerEmail: email }, { vendorId: email }, { vendorId: userId }] }
+                : { $or: [{ customerEmail: email }, { email }, { customerId: userId }] };
 
-    const statusCounts = orders.reduce((acc, order) => {
-        const key = String(order.status || "pending").toLowerCase();
+    const orders = await ordersCollection.find(query).sort({ createdAt: -1, _id: -1 }).toArray();
+
+    const statusCounts = orders.reduce((acc, o) => {
+        const key = (o.status || "pending").toLowerCase();
         acc[key] = (acc[key] || 0) + 1;
         return acc;
     }, {});
