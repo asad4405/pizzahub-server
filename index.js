@@ -762,7 +762,99 @@ app.route("/api/admin/profile")
             message: "Admin profile updated successfully",
         });
     });
+
+
+// all users
+app.get("/api/users", async (req, res) => {
+    const users = await usersCollection
+        .find({})
+        .toArray();
+
+    res.send({ success: true, users });
+});
+
+// block / unblock user 
+app.patch("/api/users/:id/block", async (req, res) => {
+    const filter = ObjectId.isValid(req.params.id)
+        ? { _id: new ObjectId(req.params.id) }
+        : { id: req.params.id };
+
+    const targetUser = await usersCollection.findOne(filter);
+    if (!targetUser) {
+        return res.status(404).send({ success: false, message: "User not found" });
+    }
+    if (targetUser.role === "admin") {
+        return res.status(403).send({ success: false, message: "Admin cannot be blocked" });
+    }
+
+    const isBlocked =
+        typeof req.body.isBlocked === "boolean"
+            ? req.body.isBlocked
+            : !targetUser.isBlocked;
+
+    await usersCollection.updateOne(filter, {
+        $set: { isBlocked, updatedAt: new Date() },
+    });
+
+    res.send({
+        success: true,
+        isBlocked,
+        message: isBlocked ? "User blocked" : "User unblocked",
+    });
+});
+
+// delete user without admin
+app.delete("/api/users/:id", async (req, res) => {
+    const filter = ObjectId.isValid(req.params.id)
+        ? { _id: new ObjectId(req.params.id) }
+        : { id: req.params.id };
+
+    const targetUser = await usersCollection.findOne(filter);
+    if (!targetUser) {
+        return res.status(404).send({ success: false, message: "User not found" });
+    }
+    if (targetUser.role === "admin") {
+        return res.status(403).send({ success: false, message: "Admin cannot be deleted" });
+    }
+
+    await usersCollection.deleteOne(filter);
+    res.send({ success: true, message: "User deleted" });
+});
 //  =========================== admin part end ========================= //
+
+// dashboard overview data for customer, vendor, admin
+app.get("/api/dashboard/overview", async (req, res) => {
+    const { role = "customer", email } = req.query;
+
+    let query = {};
+    if (role === "customer" && email) {
+        query = {
+            $or: [{ customerEmail: email }, { email }],
+        };
+    } else if (role === "vendor" && email) {
+        query = {
+            $or: [{ vendorEmail: email }, { sellerEmail: email }],
+        };
+    }
+
+    const orders = await ordersCollection
+        .find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray();
+
+    const statusCounts = orders.reduce((acc, order) => {
+        const key = String(order.status || "pending").toLowerCase();
+        acc[key] = (acc[key] || 0) + 1;
+        return acc;
+    }, {});
+
+    res.send({
+        success: true,
+        totalOrders: orders.length,
+        statusCounts,
+        recentOrders: orders.slice(0, 5),
+    });
+});
 
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
