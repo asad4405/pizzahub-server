@@ -47,7 +47,7 @@ app.get("/", (req, res) => {
 
 // =========================== website part start ========================= //
 app.get("/api/menu-items", async (req, res) => {
-    const query = { status: "approved" };
+    const query = { status: { $regex: /^approved$/i } };
 
     if (req.query.category && req.query.category !== "all") {
         query.category = String(req.query.category);
@@ -75,12 +75,58 @@ app.get("/api/menu-items", async (req, res) => {
         sortOption._id = -1;
     }
 
-    const items = await menuItemsCollection
-        .find(query)
-        .sort(sortOption)
-        .toArray();
+    const items = await menuItemsCollection.find(query).sort(sortOption).toArray();
 
-    res.send({ success: true, items });
+    const vendorIds = [...new Set(items.map((i) => String(i.vendorId || "")).filter(Boolean))];
+    const objectIds = vendorIds
+        .filter((id) => ObjectId.isValid(id))
+        .map((id) => new ObjectId(id));
+
+    const vendorFilter = {
+        $or: [
+            { _id: { $in: [...objectIds, ...vendorIds] } },
+            { vendorId: { $in: [...objectIds, ...vendorIds] } },
+        ],
+    };
+
+    const vendorsFromVendors = typeof vendorsCollection !== "undefined"
+        ? await vendorsCollection.find(vendorFilter).toArray()
+        : [];
+
+    const vendorsFromUsers = typeof usersCollection !== "undefined"
+        ? await usersCollection.find(vendorFilter).toArray()
+        : [];
+
+    const allVendors = [...vendorsFromVendors, ...vendorsFromUsers];
+
+    const vendorMap = new Map();
+    for (const v of allVendors) {
+        const name = v.businessName || v.vendorName || v.shopName || v.name || "";
+        if (!name) continue;
+        if (v._id) vendorMap.set(String(v._id), name);
+        if (v.vendorId) vendorMap.set(String(v.vendorId), name);
+    }
+
+    let result = items.map((item) => ({
+        ...item,
+        vendorName: vendorMap.get(String(item.vendorId || "")) || "",
+    }));
+
+    if (req.query.search && String(req.query.search).trim() !== "") {
+        const term = String(req.query.search).trim().toLowerCase();
+        const matchedVendorItems = await menuItemsCollection.find({ status: { $regex: /^approved$/i } }).toArray();
+        const extraIds = new Set(result.map((r) => String(r._id)));
+
+        for (const item of matchedVendorItems) {
+            const vName = vendorMap.get(String(item.vendorId || "")) || "";
+            if (vName.toLowerCase().includes(term) && !extraIds.has(String(item._id))) {
+                result.push({ ...item, vendorName: vName });
+                extraIds.add(String(item._id));
+            }
+        }
+    }
+
+    res.send({ success: true, items: result });
 });
 
 app.get("/api/menu-items/:id", async (req, res) => {
