@@ -25,6 +25,7 @@ const db = connectedClient.db("pizzahub");
 const menuItemsCollection = db.collection("menu");
 const usersCollection = db.collection("user");
 const ordersCollection = db.collection("order");
+const transactionsCollection = db.collection("transactions");
 
 const findUserByIdOrEmail = async ({ userId, email }) => {
     if (email) {
@@ -85,6 +86,7 @@ app.get("/api/menu-items", async (req, res) => {
     const vendorFilter = {
         $or: [
             { _id: { $in: [...objectIds, ...vendorIds] } },
+            { id: { $in: vendorIds } },
             { vendorId: { $in: [...objectIds, ...vendorIds] } },
         ],
     };
@@ -104,6 +106,7 @@ app.get("/api/menu-items", async (req, res) => {
         const name = v.businessName || v.vendorName || v.shopName || v.name || "";
         if (!name) continue;
         if (v._id) vendorMap.set(String(v._id), name);
+        if (v.id) vendorMap.set(String(v.id), name);
         if (v.vendorId) vendorMap.set(String(v.vendorId), name);
     }
 
@@ -153,7 +156,6 @@ app.get("/api/menu-items/:id", async (req, res) => {
 // =========================== website part end ========================= //
 
 // =========================== orders part start ========================= //
-// create order (with DB-level isBlocked & role check)
 app.post("/api/orders", async (req, res) => {
     const {
         menuItemId,
@@ -215,7 +217,6 @@ app.post("/api/orders", async (req, res) => {
     });
 });
 
-// single unified GET /api/orders
 app.get("/api/orders", async (req, res) => {
     const { role, vendorId, customerId, customerEmail } = req.query;
 
@@ -244,7 +245,6 @@ app.get("/api/orders", async (req, res) => {
     });
 });
 
-// cancel order customer only pending
 app.patch("/api/orders/:id/cancel", async (req, res) => {
     const { id } = req.params;
 
@@ -273,7 +273,6 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
     res.send({ success: true, message: "Order cancelled successfully" });
 });
 
-// update order status (vendor / admin)
 app.patch("/api/orders/:id/status", async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
@@ -300,7 +299,6 @@ app.patch("/api/orders/:id/status", async (req, res) => {
     res.send({ success: true, message: `Order marked as ${status}` });
 });
 
-// delete order admin
 app.delete("/api/orders/:id", async (req, res) => {
     const { id } = req.params;
 
@@ -522,6 +520,10 @@ app.get("/api/menu-items/vendor/:vendorId", async (req, res) => {
 
 app.post("/api/menu-items", async (req, res) => {
     const { vendorId, itemName, category, description, price, location, image, imageUrl } = req.body;
+
+    if (!vendorId) {
+        return res.status(400).send({ success: false, message: "vendorId is required" });
+    }
 
     const vendor = await findUserByIdOrEmail({ userId: vendorId });
     const isPremium = vendor?.subscriptionPlan === "premium";
@@ -782,6 +784,91 @@ app.get("/api/dashboard/overview", async (req, res) => {
         totalOrders: orders.length,
         statusCounts,
         recentOrders: orders.slice(0, 5),
+    });
+});
+
+// subscription confirm
+app.post("/api/vendor/subscription/confirm", async (req, res) => {
+    const {
+        stripeSessionId,
+        paymentIntentId = "",
+        vendorId = "",
+        vendorEmail = "",
+        vendorName = "",
+        amount = 19.99,
+        currency = "USD",
+    } = req.body || {};
+
+    if (!stripeSessionId || (!vendorId && !vendorEmail)) {
+        return res.status(400).send({
+            success: false,
+            message: "stripeSessionId and vendor identifier are required",
+        });
+    }
+
+    const vendor = await findUserByIdOrEmail({ userId: vendorId, email: vendorEmail });
+    if (!vendor) {
+        return res.status(404).send({ success: false, message: "Vendor not found" });
+    }
+
+    const cleanSessionId = String(stripeSessionId).trim();
+    const finalAmount = Number((Number(amount) || 19.99).toFixed(2));
+    const existingTx = await transactionsCollection.findOne({
+        stripeSessionId: cleanSessionId,
+    });
+
+    if (!existingTx) {
+        await transactionsCollection.insertOne({
+            stripeSessionId: cleanSessionId,
+            paymentIntentId: String(paymentIntentId || ""),
+            vendorId: String(vendor.id || vendor._id),
+            vendorEmail: String(vendor.email || vendorEmail || "").trim(),
+            vendorName: String(vendor.businessName || vendor.name || vendorName || "").trim(),
+            plan: "premium",
+            amount: finalAmount,
+            currency: String(currency || "USD").toUpperCase(),
+            status: "paid",
+            createdAt: new Date(),
+        });
+    }
+
+    const userFilter = vendor.email
+        ? { email: vendor.email }
+        : ObjectId.isValid(String(vendor._id))
+            ? { _id: new ObjectId(String(vendor._id)) }
+            : { id: String(vendor.id) };
+
+    await usersCollection.updateOne(userFilter, {
+        $set: {
+            subscriptionPlan: "premium",
+            upgradedAt: vendor.upgradedAt || new Date(),
+            updatedAt: new Date(),
+        },
+    });
+
+    res.send({
+        success: true,
+        message: "Upgraded to Premium plan!",
+        subscriptionPlan: "premium",
+    });
+});
+
+// all transactions 
+app.get("/api/admin/transactions", async (req, res) => {
+    const transactions = await transactionsCollection
+        .find({})
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray();
+
+    const totalRevenue = transactions.reduce(
+        (sum, tx) => sum + (Number(tx.amount) || 0),
+        0
+    );
+
+    res.send({
+        success: true,
+        transactions,
+        totalRevenue: Number(totalRevenue.toFixed(2)),
     });
 });
 
