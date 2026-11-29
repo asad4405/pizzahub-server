@@ -3,9 +3,89 @@ import cors from "cors";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 
 const app = express();
 const PORT = process.env.PORT || 8000;
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+
+app.post(
+    "/api/webhooks/stripe",
+    express.raw({ type: "application/json" }),
+    async (req, res) => {
+        const sig = req.headers["stripe-signature"];
+        let event;
+
+        try {
+            event = stripe.webhooks.constructEvent(
+                req.body,
+                sig,
+                process.env.STRIPE_WEBHOOK_SECRET
+            );
+        } catch (err) {
+            console.error("Webhook Signature Error:", err.message);
+            return res.status(400).send({ message: `Webhook Error: ${err.message}` });
+        }
+
+        if (event.type === "checkout.session.completed") {
+            const session = event.data.object;
+
+            if (session.payment_status === "paid") {
+                const vendorId = String(session.metadata?.vendorId || "").trim();
+                const vendorEmail = String(
+                    session.metadata?.vendorEmail || session.customer_email || ""
+                ).trim();
+                const vendorName = String(session.metadata?.vendorName || "").trim();
+                const finalAmount = Number(((session.amount_total || 1999) / 100).toFixed(2));
+                const currency = String(session.currency || "usd").toUpperCase();
+
+                const vendor = await findUserByIdOrEmail({
+                    userId: vendorId,
+                    email: vendorEmail,
+                });
+
+                if (vendor) {
+                    const existingTx = await transactionsCollection.findOne({
+                        stripeSessionId: session.id,
+                    });
+
+                    if (!existingTx) {
+                        await transactionsCollection.insertOne({
+                            stripeSessionId: session.id,
+                            paymentIntentId: String(session.payment_intent || ""),
+                            vendorId: String(vendor.id || vendor._id),
+                            vendorEmail: String(vendor.email || vendorEmail).trim(),
+                            vendorName: String(
+                                vendor.businessName || vendor.name || vendorName || ""
+                            ).trim(),
+                            plan: "premium",
+                            amount: finalAmount,
+                            currency,
+                            status: "paid",
+                            createdAt: new Date(),
+                        });
+                    }
+
+                    const userFilter = vendor.email
+                        ? { email: vendor.email }
+                        : ObjectId.isValid(String(vendor._id))
+                            ? { _id: new ObjectId(String(vendor._id)) }
+                            : { id: String(vendor.id) };
+
+                    await usersCollection.updateOne(userFilter, {
+                        $set: {
+                            subscriptionPlan: "premium",
+                            upgradedAt: vendor.upgradedAt || new Date(),
+                            updatedAt: new Date(),
+                        },
+                    });
+                }
+            }
+        }
+
+        res.send({ received: true });
+    }
+);
 
 app.use(cors());
 app.use(express.json());
@@ -849,86 +929,78 @@ app.get("/api/dashboard/overview", verifyToken, async (req, res) => {
     });
 });
 
-// subscription confirm
+// subscription status check (webhook already activates premium & records transaction)
 app.post(
     "/api/vendor/subscription/confirm",
     verifyToken,
     requireRoleApi("vendor"),
     async (req, res) => {
-        const {
-            stripeSessionId,
-            paymentIntentId = "",
-            vendorId = "",
-            vendorEmail = "",
-            vendorName = "",
-            amount = 19.99,
-            currency = "USD",
-        } = req.body || {};
+        const { stripeSessionId = "", vendorId = "", vendorEmail = "" } = req.body || {};
 
         const resolvedVendorId = String(
             vendorId || req.user?.sub || req.user?.id || req.user?.userId || ""
         ).trim();
         const resolvedVendorEmail = String(vendorEmail || req.user?.email || "").trim();
 
-        if (!stripeSessionId || (!resolvedVendorId && !resolvedVendorEmail)) {
-            return res.status(400).send({
-                success: false,
-                message: "stripeSessionId and vendor identifier are required",
-            });
-        }
-
         const vendor = await findUserByIdOrEmail({
             userId: resolvedVendorId,
             email: resolvedVendorEmail,
         });
+
         if (!vendor) {
-            return res.status(404).send({ success: false, message: "Vendor not found" });
-        }
-
-        const cleanSessionId = String(stripeSessionId).trim();
-        const finalAmount = Number((Number(amount) || 19.99).toFixed(2));
-        const existingTx = await transactionsCollection.findOne({
-            stripeSessionId: cleanSessionId,
-        });
-
-        if (!existingTx) {
-            await transactionsCollection.insertOne({
-                stripeSessionId: cleanSessionId,
-                paymentIntentId: String(paymentIntentId || ""),
-                vendorId: String(vendor.id || vendor._id),
-                vendorEmail: String(vendor.email || resolvedVendorEmail).trim(),
-                vendorName: String(vendor.businessName || vendor.name || vendorName || "").trim(),
-                plan: "premium",
-                amount: finalAmount,
-                currency: String(currency || "USD").toUpperCase(),
-                status: "paid",
-                createdAt: new Date(),
+            return res.status(404).send({
+                success: false,
+                message: "Vendor not found",
             });
         }
 
-        const userFilter = vendor.email
-            ? { email: vendor.email }
-            : ObjectId.isValid(String(vendor._id))
-                ? { _id: new ObjectId(String(vendor._id)) }
-                : { id: String(vendor.id) };
+        if (stripeSessionId) {
+            try {
+                const session = await stripe.checkout.sessions.retrieve(
+                    String(stripeSessionId).trim()
+                );
+                const metaVendorId = String(session.metadata?.vendorId || "").trim();
+                const metaVendorEmail = String(
+                    session.metadata?.vendorEmail || session.customer_email || ""
+                )
+                    .trim()
+                    .toLowerCase();
 
-        await usersCollection.updateOne(userFilter, {
-            $set: {
-                subscriptionPlan: "premium",
-                upgradedAt: vendor.upgradedAt || new Date(),
-                updatedAt: new Date(),
-            },
-        });
+                const belongsToVendor =
+                    (metaVendorId &&
+                        [String(vendor.id || ""), String(vendor._id || "")].includes(metaVendorId)) ||
+                    (metaVendorEmail &&
+                        vendor.email &&
+                        metaVendorEmail === String(vendor.email).trim().toLowerCase());
+
+                if (!belongsToVendor) {
+                    return res.status(403).send({
+                        success: false,
+                        message: "This checkout session does not belong to this vendor",
+                    });
+                }
+            } catch (err) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Invalid Stripe session ID",
+                });
+            }
+        }
+
+        const isPremium = vendor.subscriptionPlan === "premium";
 
         res.send({
             success: true,
-            message: "Upgraded to Premium plan!",
-            subscriptionPlan: "premium",
+            isPremium,
+            subscriptionPlan: isPremium ? "premium" : "free",
+            message: isPremium
+                ? "Premium plan is active!"
+                : "Payment pending webhook verification.",
         });
     }
 );
 
-// all transactions
+// all transactions 
 app.get(
     "/api/admin/transactions",
     verifyToken,
@@ -951,7 +1023,6 @@ app.get(
         });
     }
 );
-
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
 });
