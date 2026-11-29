@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
 const PORT = process.env.PORT || 8000;
@@ -27,6 +28,10 @@ const usersCollection = db.collection("user");
 const ordersCollection = db.collection("order");
 const transactionsCollection = db.collection("transactions");
 
+const JWKS = createRemoteJWKSet(
+    new URL(`${process.env.CLIENT_URL}/api/auth/jwks`)
+);
+
 const findUserByIdOrEmail = async ({ userId, email }) => {
     if (email) {
         return usersCollection.findOne({ email: String(email).trim() });
@@ -42,11 +47,51 @@ const findUserByIdOrEmail = async ({ userId, email }) => {
     return null;
 };
 
+const verifyToken = async (req, res, next) => {
+    try {
+        const authHeader = req.headers.authorization;
+        if (!authHeader) {
+            return res.status(401).send({ message: "Unauthorized" });
+        }
+
+        const token = authHeader.split(" ")[1];
+        if (!token) {
+            return res.status(401).send({ message: "Unauthorized" });
+        }
+
+        const { payload } = await jwtVerify(token, JWKS);
+        req.user = payload;
+        next();
+    } catch (error) {
+        console.error("Token Verification Error:", error.message);
+        return res.status(401).send({ message: "Invalid token" });
+    }
+};
+
+const requireRoleApi = (...roles) => async (req, res, next) => {
+    let role = req.user?.role;
+
+    if (!role) {
+        const dbUser = await findUserByIdOrEmail({
+            userId: req.user?.sub || req.user?.id || req.user?.userId,
+            email: req.user?.email,
+        });
+        role = dbUser?.role;
+        req.dbUser = dbUser;
+    }
+
+    if (!role || !roles.includes(role)) {
+        return res.status(403).send({ message: "Forbidden" });
+    }
+
+    next();
+};
+
 app.get("/", (req, res) => {
     res.send("Server Runing ...");
 });
 
-// =========================== website part start ========================= //
+// =========================== website part start (public) ========================= //
 app.get("/api/menu-items", async (req, res) => {
     const query = { status: { $regex: /^approved$/i } };
 
@@ -156,7 +201,7 @@ app.get("/api/menu-items/:id", async (req, res) => {
 // =========================== website part end ========================= //
 
 // =========================== orders part start ========================= //
-app.post("/api/orders", async (req, res) => {
+app.post("/api/orders", verifyToken, requireRoleApi("customer"), async (req, res) => {
     const {
         menuItemId,
         itemName,
@@ -172,11 +217,14 @@ app.post("/api/orders", async (req, res) => {
         customerRole,
     } = req.body;
 
-    if (!customerId && !customerEmail) {
+    const resolvedId = customerId || req.user?.sub || req.user?.id || req.user?.userId;
+    const resolvedEmail = customerEmail || req.user?.email;
+
+    if (!resolvedId && !resolvedEmail) {
         return res.status(401).send({ success: false, message: "Login required" });
     }
 
-    const dbUser = await findUserByIdOrEmail({ userId: customerId, email: customerEmail });
+    const dbUser = await findUserByIdOrEmail({ userId: resolvedId, email: resolvedEmail });
 
     if (dbUser?.isBlocked) {
         return res.status(403).send({
@@ -185,7 +233,7 @@ app.post("/api/orders", async (req, res) => {
         });
     }
 
-    const effectiveRole = dbUser?.role || customerRole;
+    const effectiveRole = dbUser?.role || customerRole || req.user?.role;
     if (effectiveRole !== "customer") {
         return res.status(403).send({ success: false, message: "Only customers can order" });
     }
@@ -203,9 +251,9 @@ app.post("/api/orders", async (req, res) => {
         deliveryDate,
         deliveryAddress,
         note: note || "",
-        customerId: dbUser?.id || customerId || null,
-        customerName: dbUser?.name || customerName || "",
-        customerEmail: dbUser?.email || customerEmail || "",
+        customerId: dbUser?.id || resolvedId || null,
+        customerName: dbUser?.name || customerName || req.user?.name || "",
+        customerEmail: dbUser?.email || resolvedEmail || "",
         status: "pending",
         createdAt: new Date(),
     };
@@ -217,7 +265,7 @@ app.post("/api/orders", async (req, res) => {
     });
 });
 
-app.get("/api/orders", async (req, res) => {
+app.get("/api/orders", verifyToken, async (req, res) => {
     const { role, vendorId, customerId, customerEmail } = req.query;
 
     let query = {};
@@ -245,7 +293,7 @@ app.get("/api/orders", async (req, res) => {
     });
 });
 
-app.patch("/api/orders/:id/cancel", async (req, res) => {
+app.patch("/api/orders/:id/cancel", verifyToken, requireRoleApi("customer"), async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
@@ -273,7 +321,7 @@ app.patch("/api/orders/:id/cancel", async (req, res) => {
     res.send({ success: true, message: "Order cancelled successfully" });
 });
 
-app.patch("/api/orders/:id/status", async (req, res) => {
+app.patch("/api/orders/:id/status", verifyToken, requireRoleApi("vendor", "admin"), async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
@@ -299,7 +347,7 @@ app.patch("/api/orders/:id/status", async (req, res) => {
     res.send({ success: true, message: `Order marked as ${status}` });
 });
 
-app.delete("/api/orders/:id", async (req, res) => {
+app.delete("/api/orders/:id", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
@@ -316,19 +364,21 @@ app.delete("/api/orders/:id", async (req, res) => {
 });
 // =========================== orders part end ========================= //
 
-// =========================== customer & vendor profile ========================= //
+// =========================== customer, vendor & admin profile ========================= //
 app.route("/api/customer/profile")
-    .get(async (req, res) => {
+    .get(verifyToken, requireRoleApi("customer"), async (req, res) => {
         const { email, userId } = req.query;
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
 
-        if (!email && !userId) {
+        if (!targetEmail && !targetId) {
             return res.status(400).send({
                 success: false,
                 message: "Email or userId is required",
             });
         }
 
-        const profile = await findUserByIdOrEmail({ userId, email });
+        const profile = await findUserByIdOrEmail({ userId: targetId, email: targetEmail });
 
         if (!profile) {
             return res.status(404).send({
@@ -339,21 +389,23 @@ app.route("/api/customer/profile")
 
         res.send({ success: true, profile });
     })
-    .patch(async (req, res) => {
+    .patch(verifyToken, requireRoleApi("customer"), async (req, res) => {
         const { userId, email, name, phone, address, image } = req.body;
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
 
-        if (!userId && !email) {
+        if (!targetId && !targetEmail) {
             return res.status(400).send({
                 success: false,
                 message: "User ID or email is required",
             });
         }
 
-        const filter = email
-            ? { email: String(email).trim() }
-            : ObjectId.isValid(String(userId))
-                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
-                : { id: String(userId) };
+        const filter = targetEmail
+            ? { email: String(targetEmail).trim() }
+            : ObjectId.isValid(String(targetId))
+                ? { $or: [{ _id: new ObjectId(String(targetId)) }, { id: String(targetId) }] }
+                : { id: String(targetId) };
 
         const result = await usersCollection.updateOne(filter, {
             $set: {
@@ -376,17 +428,19 @@ app.route("/api/customer/profile")
     });
 
 app.route("/api/vendor/profile")
-    .get(async (req, res) => {
+    .get(verifyToken, requireRoleApi("vendor"), async (req, res) => {
         const { email, userId } = req.query;
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
 
-        if (!email && !userId) {
+        if (!targetEmail && !targetId) {
             return res.status(400).send({
                 success: false,
                 message: "Email or userId is required",
             });
         }
 
-        const profile = await findUserByIdOrEmail({ userId, email });
+        const profile = await findUserByIdOrEmail({ userId: targetId, email: targetEmail });
 
         if (!profile) {
             return res.status(404).send({
@@ -397,7 +451,7 @@ app.route("/api/vendor/profile")
 
         res.send({ success: true, profile });
     })
-    .patch(async (req, res) => {
+    .patch(verifyToken, requireRoleApi("vendor"), async (req, res) => {
         const {
             userId,
             email,
@@ -409,18 +463,21 @@ app.route("/api/vendor/profile")
             image,
         } = req.body;
 
-        if (!userId && !email) {
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
+
+        if (!targetId && !targetEmail) {
             return res.status(400).send({
                 success: false,
                 message: "User ID or email is required",
             });
         }
 
-        const filter = email
-            ? { email: String(email).trim() }
-            : ObjectId.isValid(String(userId))
-                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
-                : { id: String(userId) };
+        const filter = targetEmail
+            ? { email: String(targetEmail).trim() }
+            : ObjectId.isValid(String(targetId))
+                ? { $or: [{ _id: new ObjectId(String(targetId)) }, { id: String(targetId) }] }
+                : { id: String(targetId) };
 
         const result = await usersCollection.updateOne(filter, {
             $set: {
@@ -446,17 +503,19 @@ app.route("/api/vendor/profile")
     });
 
 app.route("/api/admin/profile")
-    .get(async (req, res) => {
+    .get(verifyToken, requireRoleApi("admin"), async (req, res) => {
         const { email, userId } = req.query;
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
 
-        if (!email && !userId) {
+        if (!targetEmail && !targetId) {
             return res.status(400).send({
                 success: false,
                 message: "Email or userId is required",
             });
         }
 
-        const profile = await findUserByIdOrEmail({ userId, email });
+        const profile = await findUserByIdOrEmail({ userId: targetId, email: targetEmail });
 
         if (!profile) {
             return res.status(404).send({
@@ -467,21 +526,23 @@ app.route("/api/admin/profile")
 
         res.send({ success: true, profile });
     })
-    .patch(async (req, res) => {
+    .patch(verifyToken, requireRoleApi("admin"), async (req, res) => {
         const { userId, email, name, phone, address, image } = req.body;
+        const targetEmail = email || req.user?.email;
+        const targetId = userId || req.user?.sub || req.user?.id || req.user?.userId;
 
-        if (!userId && !email) {
+        if (!targetId && !targetEmail) {
             return res.status(400).send({
                 success: false,
                 message: "User ID or email is required",
             });
         }
 
-        const filter = email
-            ? { email: String(email).trim() }
-            : ObjectId.isValid(String(userId))
-                ? { $or: [{ _id: new ObjectId(String(userId)) }, { id: String(userId) }] }
-                : { id: String(userId) };
+        const filter = targetEmail
+            ? { email: String(targetEmail).trim() }
+            : ObjectId.isValid(String(targetId))
+                ? { $or: [{ _id: new ObjectId(String(targetId)) }, { id: String(targetId) }] }
+                : { id: String(targetId) };
 
         const result = await usersCollection.updateOne(filter, {
             $set: {
@@ -504,7 +565,7 @@ app.route("/api/admin/profile")
     });
 
 // =========================== vendor menu part ========================= //
-app.get("/api/menu-items/vendor/:vendorId", async (req, res) => {
+app.get("/api/menu-items/vendor/:vendorId", verifyToken, requireRoleApi("vendor"), async (req, res) => {
     const vendor = await findUserByIdOrEmail({ userId: req.params.vendorId });
     const items = await menuItemsCollection
         .find({ vendorId: req.params.vendorId })
@@ -518,18 +579,19 @@ app.get("/api/menu-items/vendor/:vendorId", async (req, res) => {
     });
 });
 
-app.post("/api/menu-items", async (req, res) => {
+app.post("/api/menu-items", verifyToken, requireRoleApi("vendor"), async (req, res) => {
     const { vendorId, itemName, category, description, price, location, image, imageUrl } = req.body;
+    const resolvedVendorId = vendorId || req.user?.sub || req.user?.id || req.user?.userId;
 
-    if (!vendorId) {
+    if (!resolvedVendorId) {
         return res.status(400).send({ success: false, message: "vendorId is required" });
     }
 
-    const vendor = await findUserByIdOrEmail({ userId: vendorId });
+    const vendor = await findUserByIdOrEmail({ userId: resolvedVendorId });
     const isPremium = vendor?.subscriptionPlan === "premium";
 
     const activeCount = await menuItemsCollection.countDocuments({
-        vendorId,
+        vendorId: resolvedVendorId,
         status: { $in: ["pending", "approved"] },
     });
 
@@ -538,7 +600,7 @@ app.post("/api/menu-items", async (req, res) => {
     }
 
     const newItem = {
-        vendorId,
+        vendorId: resolvedVendorId,
         itemName,
         category,
         description: description || "",
@@ -558,7 +620,7 @@ app.post("/api/menu-items", async (req, res) => {
     });
 });
 
-app.patch("/api/menu-items/:id/status", async (req, res) => {
+app.patch("/api/menu-items/:id/status", verifyToken, requireRoleApi("vendor"), async (req, res) => {
     const { id } = req.params;
     const { vendorId, status } = req.body;
 
@@ -586,7 +648,7 @@ app.patch("/api/menu-items/:id/status", async (req, res) => {
     }
 
     const result = await menuItemsCollection.updateOne(
-        { _id: new ObjectId(id), vendorId },
+        { _id: new ObjectId(id), ...(vendorId ? { vendorId } : {}) },
         { $set: { status } }
     );
 
@@ -597,7 +659,7 @@ app.patch("/api/menu-items/:id/status", async (req, res) => {
     res.send({ success: true, message: `Menu item marked as ${status}!` });
 });
 
-app.patch("/api/menu-items/:id", async (req, res) => {
+app.patch("/api/menu-items/:id", verifyToken, requireRoleApi("vendor"), async (req, res) => {
     const { id } = req.params;
     const { vendorId, itemName, category, price, location, description, image, imageUrl } = req.body;
 
@@ -616,7 +678,7 @@ app.patch("/api/menu-items/:id", async (req, res) => {
     };
 
     const result = await menuItemsCollection.updateOne(
-        { _id: new ObjectId(id), vendorId },
+        { _id: new ObjectId(id), ...(vendorId ? { vendorId } : {}) },
         { $set: updatedFields }
     );
 
@@ -627,7 +689,7 @@ app.patch("/api/menu-items/:id", async (req, res) => {
     res.send({ success: true, message: "Menu item updated successfully!" });
 });
 
-app.delete("/api/menu-items/:id", async (req, res) => {
+app.delete("/api/menu-items/:id", verifyToken, requireRoleApi("vendor"), async (req, res) => {
     const { id } = req.params;
     const vendorId = req.body?.vendorId || req.query?.vendorId;
 
@@ -648,7 +710,7 @@ app.delete("/api/menu-items/:id", async (req, res) => {
 });
 
 // =========================== admin part start ========================= //
-app.get("/api/admin/menu-items", async (req, res) => {
+app.get("/api/admin/menu-items", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const status = req.query.status ? String(req.query.status) : "";
     const filter = status && status !== "all" ? { status } : {};
 
@@ -660,7 +722,7 @@ app.get("/api/admin/menu-items", async (req, res) => {
     res.send({ success: true, items });
 });
 
-app.patch("/api/admin/menu-items/:id/status", async (req, res) => {
+app.patch("/api/admin/menu-items/:id/status", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
@@ -688,7 +750,7 @@ app.patch("/api/admin/menu-items/:id/status", async (req, res) => {
     res.send({ success: true, message: `Menu item marked as ${status}!` });
 });
 
-app.delete("/api/admin/menu-items/:id", async (req, res) => {
+app.delete("/api/admin/menu-items/:id", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
@@ -704,12 +766,12 @@ app.delete("/api/admin/menu-items/:id", async (req, res) => {
     res.send({ success: true, message: "Menu item deleted successfully!" });
 });
 
-app.get("/api/users", async (req, res) => {
+app.get("/api/users", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const users = await usersCollection.find({}).toArray();
     res.send({ success: true, users });
 });
 
-app.patch("/api/users/:id/block", async (req, res) => {
+app.patch("/api/users/:id/block", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const filter = ObjectId.isValid(req.params.id)
         ? { $or: [{ _id: new ObjectId(req.params.id) }, { id: req.params.id }] }
         : { id: req.params.id };
@@ -738,7 +800,7 @@ app.patch("/api/users/:id/block", async (req, res) => {
     });
 });
 
-app.delete("/api/users/:id", async (req, res) => {
+app.delete("/api/users/:id", verifyToken, requireRoleApi("admin"), async (req, res) => {
     const filter = ObjectId.isValid(req.params.id)
         ? { $or: [{ _id: new ObjectId(req.params.id) }, { id: req.params.id }] }
         : { id: req.params.id };
@@ -757,7 +819,7 @@ app.delete("/api/users/:id", async (req, res) => {
 // =========================== admin part end ========================= //
 
 // dashboard overview data for customer, vendor, admin
-app.get("/api/dashboard/overview", async (req, res) => {
+app.get("/api/dashboard/overview", verifyToken, async (req, res) => {
     const { role = "customer", email = "", userId = "" } = req.query;
 
     if (role !== "admin" && !email && !userId) {
@@ -788,89 +850,107 @@ app.get("/api/dashboard/overview", async (req, res) => {
 });
 
 // subscription confirm
-app.post("/api/vendor/subscription/confirm", async (req, res) => {
-    const {
-        stripeSessionId,
-        paymentIntentId = "",
-        vendorId = "",
-        vendorEmail = "",
-        vendorName = "",
-        amount = 19.99,
-        currency = "USD",
-    } = req.body || {};
+app.post(
+    "/api/vendor/subscription/confirm",
+    verifyToken,
+    requireRoleApi("vendor"),
+    async (req, res) => {
+        const {
+            stripeSessionId,
+            paymentIntentId = "",
+            vendorId = "",
+            vendorEmail = "",
+            vendorName = "",
+            amount = 19.99,
+            currency = "USD",
+        } = req.body || {};
 
-    if (!stripeSessionId || (!vendorId && !vendorEmail)) {
-        return res.status(400).send({
-            success: false,
-            message: "stripeSessionId and vendor identifier are required",
+        const resolvedVendorId = String(
+            vendorId || req.user?.sub || req.user?.id || req.user?.userId || ""
+        ).trim();
+        const resolvedVendorEmail = String(vendorEmail || req.user?.email || "").trim();
+
+        if (!stripeSessionId || (!resolvedVendorId && !resolvedVendorEmail)) {
+            return res.status(400).send({
+                success: false,
+                message: "stripeSessionId and vendor identifier are required",
+            });
+        }
+
+        const vendor = await findUserByIdOrEmail({
+            userId: resolvedVendorId,
+            email: resolvedVendorEmail,
         });
-    }
+        if (!vendor) {
+            return res.status(404).send({ success: false, message: "Vendor not found" });
+        }
 
-    const vendor = await findUserByIdOrEmail({ userId: vendorId, email: vendorEmail });
-    if (!vendor) {
-        return res.status(404).send({ success: false, message: "Vendor not found" });
-    }
-
-    const cleanSessionId = String(stripeSessionId).trim();
-    const finalAmount = Number((Number(amount) || 19.99).toFixed(2));
-    const existingTx = await transactionsCollection.findOne({
-        stripeSessionId: cleanSessionId,
-    });
-
-    if (!existingTx) {
-        await transactionsCollection.insertOne({
+        const cleanSessionId = String(stripeSessionId).trim();
+        const finalAmount = Number((Number(amount) || 19.99).toFixed(2));
+        const existingTx = await transactionsCollection.findOne({
             stripeSessionId: cleanSessionId,
-            paymentIntentId: String(paymentIntentId || ""),
-            vendorId: String(vendor.id || vendor._id),
-            vendorEmail: String(vendor.email || vendorEmail || "").trim(),
-            vendorName: String(vendor.businessName || vendor.name || vendorName || "").trim(),
-            plan: "premium",
-            amount: finalAmount,
-            currency: String(currency || "USD").toUpperCase(),
-            status: "paid",
-            createdAt: new Date(),
+        });
+
+        if (!existingTx) {
+            await transactionsCollection.insertOne({
+                stripeSessionId: cleanSessionId,
+                paymentIntentId: String(paymentIntentId || ""),
+                vendorId: String(vendor.id || vendor._id),
+                vendorEmail: String(vendor.email || resolvedVendorEmail).trim(),
+                vendorName: String(vendor.businessName || vendor.name || vendorName || "").trim(),
+                plan: "premium",
+                amount: finalAmount,
+                currency: String(currency || "USD").toUpperCase(),
+                status: "paid",
+                createdAt: new Date(),
+            });
+        }
+
+        const userFilter = vendor.email
+            ? { email: vendor.email }
+            : ObjectId.isValid(String(vendor._id))
+                ? { _id: new ObjectId(String(vendor._id)) }
+                : { id: String(vendor.id) };
+
+        await usersCollection.updateOne(userFilter, {
+            $set: {
+                subscriptionPlan: "premium",
+                upgradedAt: vendor.upgradedAt || new Date(),
+                updatedAt: new Date(),
+            },
+        });
+
+        res.send({
+            success: true,
+            message: "Upgraded to Premium plan!",
+            subscriptionPlan: "premium",
         });
     }
+);
 
-    const userFilter = vendor.email
-        ? { email: vendor.email }
-        : ObjectId.isValid(String(vendor._id))
-            ? { _id: new ObjectId(String(vendor._id)) }
-            : { id: String(vendor.id) };
+// all transactions
+app.get(
+    "/api/admin/transactions",
+    verifyToken,
+    requireRoleApi("admin"),
+    async (req, res) => {
+        const transactions = await transactionsCollection
+            .find({})
+            .sort({ createdAt: -1, _id: -1 })
+            .toArray();
 
-    await usersCollection.updateOne(userFilter, {
-        $set: {
-            subscriptionPlan: "premium",
-            upgradedAt: vendor.upgradedAt || new Date(),
-            updatedAt: new Date(),
-        },
-    });
+        const totalRevenue = transactions.reduce(
+            (sum, tx) => sum + (Number(tx.amount) || 0),
+            0
+        );
 
-    res.send({
-        success: true,
-        message: "Upgraded to Premium plan!",
-        subscriptionPlan: "premium",
-    });
-});
-
-// all transactions 
-app.get("/api/admin/transactions", async (req, res) => {
-    const transactions = await transactionsCollection
-        .find({})
-        .sort({ createdAt: -1, _id: -1 })
-        .toArray();
-
-    const totalRevenue = transactions.reduce(
-        (sum, tx) => sum + (Number(tx.amount) || 0),
-        0
-    );
-
-    res.send({
-        success: true,
-        transactions,
-        totalRevenue: Number(totalRevenue.toFixed(2)),
-    });
-});
+        res.send({
+            success: true,
+            transactions,
+            totalRevenue: Number(totalRevenue.toFixed(2)),
+        });
+    }
+);
 
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
