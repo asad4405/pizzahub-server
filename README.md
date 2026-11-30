@@ -4,8 +4,8 @@ Full-stack food & pizza ordering platform with role-based workflows (**Customer*
 
 ## Links
 
-* **Client Live URL:** 
-* **Server Live URL:** 
+* **Client Live URL:** https://pizzahub-web-app.vercel.app
+* **Server Live URL:** https://pizzahub-express-api.vercel.app
 * **Client Repository:** https://github.com/asad4405/pizzahub
 * **Server Repository:** https://github.com/asad4405/pizzahub-server
 
@@ -40,8 +40,10 @@ Full-stack food & pizza ordering platform with role-based workflows (**Customer*
 
 ## Environment Variables
 
-### Frontend (`.env.local` / `.env`)
+### Server (`.env.local` / `.env`)
 ```env
-NEXT_PUBLIC_API_URL=http://localhost:8000
-NEXT_PUBLIC_APP_URL=http://localhost:3000
-STRIPE_SECRET_KEY=sk_test_your_stripe_secret_key
+PORT
+MONGODB_URL
+CLIENT_URL
+STRIPE_SECRET_KEY
+STRIPE_WEBHOOK_SECRET
